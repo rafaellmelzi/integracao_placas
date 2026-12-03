@@ -63,3 +63,16 @@ def test_clean_database_migrations():
 
         app_cols_002 = [col["name"] for col in inspector.get_columns("part_application")]
         assert "axis" in app_cols_002
+
+        version_cols = {col["name"]: col for col in inspector.get_columns("vehicle_version")}
+        assert "model_id" in version_cols
+        vehicle_cols = {col["name"]: col for col in inspector.get_columns("vehicle")}
+        assert vehicle_cols["year_manufacture"]["nullable"] is True
+        assert vehicle_cols["year_model"]["nullable"] is True
+        unique_names = {item["name"] for item in inspector.get_unique_constraints("vehicle_version")}
+        assert "uq_model_version_normalized" in unique_names
+
+        command.downgrade(alembic_cfg, "004_fipe_cache_tracking")
+        inspector = inspect(engine)
+        assert "model_id" not in {col["name"] for col in inspector.get_columns("vehicle_version")}
+        command.upgrade(alembic_cfg, "head")

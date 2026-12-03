@@ -1,6 +1,6 @@
-from typing import List, Dict, Any, Optional
-from sqlalchemy.orm import Session
-from sqlalchemy import select, or_, and_
+from typing import Dict, Any, Optional
+from sqlalchemy.orm import Session, contains_eager, joinedload
+from sqlalchemy import or_
 
 from app.db.models import (
     Part, PartApplication, PartCategory, PartManufacturer,
@@ -8,10 +8,23 @@ from app.db.models import (
     VehicleVersion, VehicleEngine, PartCrossReference, ConfidenceLevel
 )
 from app.services.plate_lookup_service import PlateLookupService
-from app.services.query_normalizer import normalize_part_query
+from app.services.query_normalizer import normalize_part_query, part_search_tokens
 from app.services.vehicle_normalizer import (
     normalize_make, normalize_model, normalize_engine
 )
+
+
+def _token_match(token: str):
+    escaped = token.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    pattern = f"%{escaped}%"
+    return (
+        Part.description.ilike(pattern, escape="\\"),
+        Part.manufacturer_part_number.ilike(pattern, escape="\\"),
+        Part.oem_codes.ilike(pattern, escape="\\"),
+        PartCategory.name.ilike(pattern, escape="\\"),
+        PartCategory.code.ilike(pattern, escape="\\"),
+        PartManufacturer.name.ilike(pattern, escape="\\"),
+    )
 
 class PartsSearchService:
     def __init__(self, db: Session):
@@ -116,16 +129,36 @@ class PartsSearchService:
                 "results": []
             }
 
-        # 2. Normalize search term/category
-        search_query = query or ""
-        category_code = category or normalize_part_query(search_query)
+        # 2. Normalize search term/category. An unknown term must not return every application.
+        search_query = (query or "").strip()
+        recognized_category = normalize_part_query(search_query) if search_query else None
+        category_code = category or recognized_category
+        text_filter = bool(search_query) and recognized_category is None
 
-        # 3. Query Applications
-        app_filter = [PartApplication.vehicle_id.in_(vehicle_ids)]
-        applications = self.db.query(PartApplication).join(Part).join(PartCategory).filter(*app_filter).all()
-
+        # 3. Query applications in one statement, then batch-load mappings and cross references.
+        applications_query = (
+            self.db.query(PartApplication)
+            .join(Part, PartApplication.part_id == Part.id)
+            .join(PartCategory, Part.category_id == PartCategory.id)
+            .join(PartManufacturer, Part.manufacturer_id == PartManufacturer.id)
+            .options(
+                contains_eager(PartApplication.part).contains_eager(Part.category),
+                contains_eager(PartApplication.part).contains_eager(Part.manufacturer),
+            )
+            .filter(PartApplication.vehicle_id.in_(vehicle_ids))
+        )
         if category_code:
-            applications = [app for app in applications if app.part.category.code == category_code]
+            applications_query = applications_query.filter(PartCategory.code == category_code)
+        if text_filter:
+            tokens = part_search_tokens(search_query)
+            if not tokens:
+                applications = []
+            else:
+                for token in tokens:
+                    applications_query = applications_query.filter(or_(*_token_match(token)))
+                applications = applications_query.all()
+        else:
+            applications = applications_query.all()
 
         if not applications:
             total_parts = self.db.query(Part).count()
@@ -139,23 +172,51 @@ class PartsSearchService:
                     "results_count": 0,
                     "results": []
                 }
+            if text_filter:
+                empty_message = "Nenhuma peça compatível encontrada para o termo informado."
+            elif is_ambiguous:
+                empty_message = "Veículo possui variações com peças diferentes. Especifique versão/motorização."
+            else:
+                empty_message = "Nenhuma peça compatível encontrada."
             return {
                 "vehicle": vehicle_info,
                 "query": search_query,
                 "category_identified": category_code,
-                "status": "APPLICATION_AMBIGUOUS" if is_ambiguous else "NO_COMPATIBLE_PARTS_FOUND",
-                "message": "Veículo possui variações com peças diferentes. Especifique versão/motorização." if is_ambiguous else "Nenhuma peça compatível encontrada.",
+                "status": "APPLICATION_AMBIGUOUS" if is_ambiguous and not text_filter else "NO_COMPATIBLE_PARTS_FOUND",
+                "message": empty_message,
                 "results_count": 0,
                 "results": []
             }
+
+        part_ids = list({app.part_id for app in applications})
+        erp_by_part = {}
+        refs_by_part = {part_id: [] for part_id in part_ids}
+        if part_ids:
+            for mapping in self.db.query(ERPProductMapping).filter(ERPProductMapping.part_id.in_(part_ids)):
+                erp_by_part.setdefault(mapping.part_id, mapping)
+            cross_refs = (
+                self.db.query(PartCrossReference)
+                .options(
+                    joinedload(PartCrossReference.part).joinedload(Part.manufacturer),
+                    joinedload(PartCrossReference.reference_part).joinedload(Part.manufacturer),
+                )
+                .filter(or_(
+                    PartCrossReference.part_id.in_(part_ids),
+                    PartCrossReference.reference_part_id.in_(part_ids),
+                ))
+                .all()
+            )
+            for ref in cross_refs:
+                if ref.part_id in refs_by_part:
+                    refs_by_part[ref.part_id].append(ref)
+                if ref.reference_part_id in refs_by_part and ref.reference_part_id != ref.part_id:
+                    refs_by_part[ref.reference_part_id].append(ref)
 
         # 4. Format Results
         results = []
         for app in applications:
             part = app.part
-
-            # Find ERP product mapping
-            erp_map = self.db.query(ERPProductMapping).filter(ERPProductMapping.part_id == part.id).first()
+            erp_map = erp_by_part.get(part.id)
             erp_dict = None
             if erp_map:
                 erp_dict = {
@@ -165,13 +226,8 @@ class PartsSearchService:
                     "confidence": erp_map.confidence.value
                 }
 
-            # Find Cross References
-            cross_refs = self.db.query(PartCrossReference).filter(
-                or_(PartCrossReference.part_id == part.id, PartCrossReference.reference_part_id == part.id)
-            ).all()
-
             cross_ref_list = []
-            for ref in cross_refs:
+            for ref in refs_by_part.get(part.id, []):
                 ref_part = ref.reference_part if ref.part_id == part.id else ref.part
                 cross_ref_list.append({
                     "manufacturer": ref_part.manufacturer.name,
@@ -187,8 +243,8 @@ class PartsSearchService:
                 "ean": part.ean,
                 "description": part.description,
                 "category": part.category.name,
-                "position": app.position or "Dianteiro",
-                "axis": app.axis or "Dianteiro",
+                "position": app.position,
+                "axis": app.axis,
                 "compatibility": app.confidence.value,
                 "confidence_score": 1.0 if app.confidence == ConfidenceLevel.CONFIRMED else 0.8,
                 "source": part.source or app.source,

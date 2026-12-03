@@ -1,6 +1,6 @@
-from fastapi import FastAPI, Depends, HTTPException
+from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse, FileResponse
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 import os
@@ -12,25 +12,55 @@ install_log_redaction()
 from app.db.database import init_db, get_db
 from app.api.endpoints import router as api_router
 
+LOCAL_DEV_ORIGINS = [
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+]
+CLOUD_DOC_PATHS = {"/docs", "/redoc", "/openapi.json", f"{settings.API_V1_STR}/openapi.json"}
+
+
+def resolve_cors(deployment_mode: str, configured: list[str]) -> tuple[list[str], bool]:
+    """Explicit origins only. Credentials are never combined with allow_origins=['*']."""
+    explicit = []
+    for origin in configured or []:
+        value = str(origin).strip()
+        if value and value != "*":
+            explicit.append(value)
+    if deployment_mode == "cloud":
+        return explicit, False
+    if explicit:
+        return explicit, True
+    return list(LOCAL_DEV_ORIGINS), True
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
     yield
 
+_docs_enabled = settings.DEPLOYMENT_MODE != "cloud"
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version=settings.VERSION,
-    openapi_url=f"{settings.API_V1_STR}/openapi.json",
-    docs_url="/docs",
-    redoc_url="/redoc",
+    openapi_url=f"{settings.API_V1_STR}/openapi.json" if _docs_enabled else None,
+    docs_url="/docs" if _docs_enabled else None,
+    redoc_url="/redoc" if _docs_enabled else None,
     lifespan=lifespan
 )
 
-# CORS
+@app.middleware("http")
+async def hide_cloud_docs(request: Request, call_next):
+    if settings.DEPLOYMENT_MODE == "cloud" and request.url.path in CLOUD_DOC_PATHS:
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+    return await call_next(request)
+
+_cors_origins, _cors_credentials = resolve_cors(settings.DEPLOYMENT_MODE, settings.CORS_ORIGINS)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.CORS_ORIGINS if settings.DEPLOYMENT_MODE == "cloud" else ["*"],
-    allow_credentials=settings.DEPLOYMENT_MODE != "cloud",
+    allow_origins=_cors_origins,
+    allow_credentials=_cors_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
 )

@@ -70,8 +70,15 @@ class VehicleVersion(Base):
     __tablename__ = "vehicle_version"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    model_id: Mapped[Optional[int]] = mapped_column(ForeignKey("vehicle_model.id", ondelete="SET NULL"), nullable=True)
     name: Mapped[str] = mapped_column(String(150), nullable=False, index=True)
     normalized_name: Mapped[str] = mapped_column(String(150), nullable=False, index=True)
+
+    model: Mapped[Optional["VehicleModel"]] = relationship()
+
+    __table_args__ = (
+        UniqueConstraint("model_id", "normalized_name", name="uq_model_version_normalized"),
+    )
 
 class VehicleEngine(Base):
     __tablename__ = "vehicle_engine"
@@ -107,8 +114,8 @@ class Vehicle(Base):
     transmission_id: Mapped[Optional[int]] = mapped_column(ForeignKey("vehicle_transmission.id"), nullable=True)
     fuel_id: Mapped[Optional[int]] = mapped_column(ForeignKey("vehicle_fuel.id"), nullable=True)
 
-    year_manufacture: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
-    year_model: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    year_manufacture: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    year_model: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
     fipe_code: Mapped[Optional[str]] = mapped_column(String(20), nullable=True, index=True)
     fipe_reference: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
 

@@ -49,10 +49,10 @@ def seed_database():
         db.add_all([tcross, gol, onix, hb20])
         db.flush()
 
-        v_comfortline = VehicleVersion(name="Comfortline 200 TSI", normalized_name="COMFORTLINE 200 TSI")
-        v_highline = VehicleVersion(name="Highline 250 TSI", normalized_name="HIGHLINE 250 TSI")
-        v_lt = VehicleVersion(name="LT Turbo", normalized_name="LT TURBO")
-        v_sense = VehicleVersion(name="Sense 1.0 Flex", normalized_name="SENSE 1.0 FLEX")
+        v_comfortline = VehicleVersion(model_id=tcross.id, name="Comfortline 200 TSI", normalized_name="COMFORTLINE 200 TSI")
+        v_highline = VehicleVersion(model_id=tcross.id, name="Highline 250 TSI", normalized_name="HIGHLINE 250 TSI")
+        v_lt = VehicleVersion(model_id=onix.id, name="LT Turbo", normalized_name="LT TURBO")
+        v_sense = VehicleVersion(model_id=hb20.id, name="Sense 1.0 Flex", normalized_name="SENSE 1.0 FLEX")
         db.add_all([v_comfortline, v_highline, v_lt, v_sense])
         db.flush()
 

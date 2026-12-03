@@ -23,3 +23,8 @@ def test_query_normalizer():
 
     cat3 = normalize_part_query("filtro oleo")
     assert cat3 == "OIL_FILTER"
+
+    assert normalize_part_query("correia do alternador") is None
+    assert normalize_part_query("discoteca") is None
+    assert normalize_part_query("cor") is None
+    assert normalize_part_query("correia dentada") == "TIMING_BELT"

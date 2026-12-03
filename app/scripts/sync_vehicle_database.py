@@ -14,9 +14,10 @@ from typing import Optional, List, Dict, Any, Tuple
 from sqlalchemy.orm import Session
 from app.db.database import SessionLocal
 from app.db.models import (
-    VehicleMake, VehicleModel, VehicleVersion, VehicleFuel, Vehicle, SyncLog
+    VehicleMake, VehicleModel, VehicleFuel, Vehicle, SyncLog
 )
 from app.services.vehicle_normalizer import normalize_make, normalize_model
+from app.services.vehicle_versions import get_or_create_version
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("vehicle_sync")
@@ -324,13 +325,7 @@ class VehicleDatabaseSyncer:
                         self.db.add(db_fuel)
                         self.db.flush()
 
-                    # Upsert Version
-                    norm_ver = version_name.strip().upper()
-                    db_version = self.db.query(VehicleVersion).filter_by(normalized_name=norm_ver).first()
-                    if not db_version:
-                        db_version = VehicleVersion(name=version_name.strip(), normalized_name=norm_ver)
-                        self.db.add(db_version)
-                        self.db.flush()
+                    db_version = get_or_create_version(self.db, db_model.id, version_name)
 
                     # Check existing Vehicle by FIPE code or Make/Model/Year/Version
                     existing_vehicle = None

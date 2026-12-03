@@ -22,9 +22,13 @@ cd C:\caminho\para\o\projeto
 # 2. Criar arquivo .env a partir do modelo
 copy .env.example .env
 
-# 3. Subir todos os serviços via Docker Compose
-docker compose up -d
+# 3. Subir todos os serviços via Docker Compose (o build é necessário na primeira vez)
+docker compose up -d --build
 ```
+
+O Postgres publicado em `localhost:5432` usa o usuário `autoparts_user`, a senha `autoparts_password` e o banco `autoparts_db`. Essa senha é a mesma do `.env.example` e do `docker-compose.yml`. Dentro da rede do Compose o host do banco é `db`; a partir do Windows o host é `localhost`.
+
+O serviço `api` aplica as migrações Alembic e o seed de demonstração ao iniciar. Não é preciso rodar migration manualmente neste caminho.
 
 ---
 
@@ -46,10 +50,11 @@ Para testar uma placa real de produção:
 2. Altere:
    ```env
    APP_ENV=production
-   VEHICLE_PROVIDER=apiplaca
+   VEHICLE_PROVIDER=APIPLACA
    VEHICLE_API_KEY=SUA_CHAVE_OBTIDA_NO_PROVEDOR
    ```
-3. Reinicie os containers:
+   Para a FipePlaca use `VEHICLE_PROVIDER=FIPEPLACA` e `FIPEPLACA_API_KEY`. O nome do provedor também é aceito em minúsculas.
+3. Recrie os containers para reler o `.env`. `docker compose restart` não recarrega `env_file`:
    ```powershell
-   docker compose restart
+   docker compose up -d --force-recreate
    ```
