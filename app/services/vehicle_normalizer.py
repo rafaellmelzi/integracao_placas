@@ -28,6 +28,26 @@ def remove_accents(text: str) -> str:
     text = unicodedata.normalize('NFD', text)
     return ''.join(c for c in text if unicodedata.category(c) != 'Mn')
 
+def parse_model_year(value) -> Optional[int]:
+    """Return a plausible model year, or None when the provider omitted it."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        year = value
+    elif isinstance(value, float):
+        if not value.is_integer():
+            return None
+        year = int(value)
+    else:
+        text = str(value).strip()
+        if not text.isdigit():
+            return None
+        year = int(text)
+    if 1900 <= year <= 2100:
+        return year
+    return None
+
+
 def normalize_text(text: str) -> str:
     if not text:
         return ""

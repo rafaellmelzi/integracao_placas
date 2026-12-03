@@ -1,9 +1,12 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, BackgroundTasks
-from typing import List, Optional
-from sqlalchemy.orm import Session
-from sqlalchemy import text, distinct
+import logging
+import os
 
-from app.core.config import settings
+from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, BackgroundTasks
+from typing import Optional
+from sqlalchemy.orm import Session
+from sqlalchemy import text
+
+from app.core.config import plate_provider_configured, settings
 from app.core.security import cloud_api_access
 from app.db.database import get_db
 from app.schemas.schemas import (
@@ -21,7 +24,9 @@ from app.db.models import (
     SyncLog
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(dependencies=[Depends(cloud_api_access)])
+_UPLOAD_EXTENSIONS = {".csv", ".xlsx", ".json", ".xml"}
 
 @router.get("/health")
 def health_check(db: Session = Depends(get_db)):
@@ -37,7 +42,7 @@ def health_check(db: Session = Depends(get_db)):
     except Exception as e:
         raise HTTPException(status_code=503, detail="Database unavailable") from None
 
-    plate_provider_status = "configured" if (settings.VEHICLE_PROVIDER.upper() == "MOCK" or bool(settings.VEHICLE_API_KEY)) else "not_configured"
+    plate_provider_status = "configured" if plate_provider_configured() else "not_configured"
     catalog_parts_count = db.query(Part).count()
     catalog_status = "configured" if catalog_parts_count > 0 else "not_configured"
 
@@ -97,23 +102,30 @@ def get_vehicle_sync_status(db: Session = Depends(get_db)):
         } if last_log else None
     }
 
-def run_background_sync(db: Session, limit_makes: Optional[int]):
+def run_background_sync(limit_makes: Optional[int]):
+    """Open a private session. The request session is already closed when this runs."""
+    from app.db.database import SessionLocal
     from app.scripts.sync_vehicle_database import VehicleDatabaseSyncer
-    syncer = VehicleDatabaseSyncer(db=db, delay_sec=settings.FIPE_SYNC_DELAY, limit_makes=limit_makes)
-    syncer.run()
+    db = SessionLocal()
+    try:
+        syncer = VehicleDatabaseSyncer(db=db, delay_sec=settings.FIPE_SYNC_DELAY, limit_makes=limit_makes)
+        syncer.run()
+    except Exception:
+        logger.exception("Vehicle database sync failed")
+    finally:
+        db.close()
 
 @router.post("/vehicles/sync", status_code=202)
 def trigger_vehicle_sync(
     background_tasks: BackgroundTasks,
     limit_makes: Optional[int] = Query(None, description="Optional limit of makes for testing"),
-    db: Session = Depends(get_db)
 ):
     """
     Trigger non-blocking background vehicle database synchronization with TabelaFIPE.info public API.
     """
     if not settings.FIPE_SYNC_ENABLED:
         raise HTTPException(status_code=503, detail="FIPE bulk sync disabled")
-    background_tasks.add_task(run_background_sync, db, limit_makes)
+    background_tasks.add_task(run_background_sync, limit_makes)
     return {
         "status": "SYNC_STARTED",
         "message": "Sincronização iniciada em segundo plano. Acompanhe o progresso em GET /api/v1/vehicles/sync/status."
@@ -271,6 +283,10 @@ def create_or_update_erp_mapping(payload: ERPProductMappingCreateSchema, db: Ses
     """
     Create or update an Autcom ERP Product mapping to a catalog part.
     """
+    try:
+        mapping_type = ERPProductMappingType[payload.mapping_type]
+    except KeyError:
+        raise HTTPException(status_code=422, detail="mapping_type inválido")
     mapping = db.query(ERPProductMapping).filter(ERPProductMapping.erp_product_id == payload.erp_product_id).first()
     if not mapping:
         mapping = ERPProductMapping(
@@ -278,7 +294,7 @@ def create_or_update_erp_mapping(payload: ERPProductMappingCreateSchema, db: Ses
             part_id=payload.part_id,
             manufacturer_code=payload.manufacturer_code,
             ean=payload.ean,
-            mapping_type=ERPProductMappingType[payload.mapping_type],
+            mapping_type=mapping_type,
             confidence=ConfidenceLevel.CONFIRMED if payload.verified else ConfidenceLevel.UNVERIFIED,
             verified=payload.verified
         )
@@ -287,21 +303,48 @@ def create_or_update_erp_mapping(payload: ERPProductMappingCreateSchema, db: Ses
         mapping.part_id = payload.part_id
         mapping.manufacturer_code = payload.manufacturer_code
         mapping.ean = payload.ean
-        mapping.mapping_type = ERPProductMappingType[payload.mapping_type]
+        mapping.mapping_type = mapping_type
         mapping.verified = payload.verified
         mapping.confidence = ConfidenceLevel.CONFIRMED if payload.verified else ConfidenceLevel.UNVERIFIED
 
     db.commit()
     return {"status": "SUCCESS", "erp_product_id": payload.erp_product_id}
 
+def _validated_upload_name(filename: Optional[str]) -> str:
+    if filename is None or not str(filename).strip():
+        raise HTTPException(status_code=400, detail="Nome de arquivo ausente")
+    base = os.path.basename(str(filename).replace("\\", "/")).strip()
+    if not base or base in {".", ".."}:
+        raise HTTPException(status_code=400, detail="Nome de arquivo ausente")
+    if os.path.splitext(base)[1].lower() not in _UPLOAD_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="Unsupported file format. Allowed: .csv, .xlsx, .json, .xml")
+    return base
+
+
+async def _read_limited_upload(file: UploadFile) -> bytes:
+    chunks = []
+    total = 0
+    limit = settings.CATALOG_MAX_UPLOAD_BYTES
+    while True:
+        block = await file.read(64 * 1024)
+        if not block:
+            break
+        total += len(block)
+        if total > limit:
+            raise HTTPException(status_code=413, detail="Arquivo excede o limite de upload")
+        chunks.append(block)
+    return b"".join(chunks)
+
+
 @router.post("/catalog/import")
 async def import_catalog_file(file: UploadFile = File(...), mapping_json: Optional[str] = None, db: Session = Depends(get_db)):
     """
     Import catalog applicability data from CSV, XLSX, JSON, or XML files.
     """
+    from app.importers.catalog_importer import CatalogImportError
+    filename = _validated_upload_name(file.filename)
+    content_bytes = await _read_limited_upload(file)
     importer = CatalogImporter(db)
-    filename = file.filename.lower()
-    content_bytes = await file.read()
 
     mapping_dict = None
     if mapping_json:
@@ -309,17 +352,18 @@ async def import_catalog_file(file: UploadFile = File(...), mapping_json: Option
         try:
             mapping_dict = json.loads(mapping_json)
         except Exception:
-            pass
+            raise HTTPException(status_code=400, detail="mapping_json inválido")
 
-    if filename.endswith(".csv"):
-        res = importer.import_from_csv(content_bytes.decode("utf-8", errors="ignore"), source_name=filename, column_mapping=mapping_dict)
-    elif filename.endswith(".xlsx"):
-        res = importer.import_from_xlsx(content_bytes, source_name=filename, column_mapping=mapping_dict)
-    elif filename.endswith(".json"):
-        res = importer.import_from_json(content_bytes.decode("utf-8", errors="ignore"), source_name=filename, column_mapping=mapping_dict)
-    elif filename.endswith(".xml"):
-        res = importer.import_from_xml(content_bytes.decode("utf-8", errors="ignore"), source_name=filename, column_mapping=mapping_dict)
-    else:
-        raise HTTPException(status_code=400, detail="Unsupported file format. Allowed: .csv, .xlsx, .json, .xml")
-
+    extension = os.path.splitext(filename)[1].lower()
+    try:
+        if extension == ".csv":
+            res = importer.import_from_csv(content_bytes.decode("utf-8", errors="ignore"), source_name=filename, column_mapping=mapping_dict)
+        elif extension == ".xlsx":
+            res = importer.import_from_xlsx(content_bytes, source_name=filename, column_mapping=mapping_dict)
+        elif extension == ".json":
+            res = importer.import_from_json(content_bytes.decode("utf-8", errors="ignore"), source_name=filename, column_mapping=mapping_dict)
+        else:
+            res = importer.import_from_xml(content_bytes.decode("utf-8", errors="ignore"), source_name=filename, column_mapping=mapping_dict)
+    except CatalogImportError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return res

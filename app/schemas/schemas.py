@@ -25,10 +25,18 @@ class CacheInfoSchema(BaseModel):
     confidence: float
     from_cache: bool
 
+class IdentificationSchema(BaseModel):
+    status: str
+    exact_version: bool
+    candidate_count: int
+
+
 class PlateLookupResponseSchema(BaseModel):
     plate: str
     status: str
     vehicle: Optional[VehicleResponseSchema] = None
+    identification: Optional[IdentificationSchema] = None
+    fipe_candidates: List[Dict[str, Any]] = Field(default_factory=list)
     is_ambiguous: bool = False
     possible_vehicle_ids: Optional[List[int]] = []
     cache_info: Optional[CacheInfoSchema] = None
@@ -130,5 +138,5 @@ class ERPProductMappingCreateSchema(BaseModel):
     part_id: Optional[int] = None
     manufacturer_code: Optional[str] = None
     ean: Optional[str] = None
-    mapping_type: str = "MANUFACTURER_CODE"
+    mapping_type: Literal["EAN", "MANUFACTURER_CODE", "OEM_CODE", "CROSS_REFERENCE", "MANUAL", "SUGGESTED_AI"] = "MANUFACTURER_CODE"
     verified: bool = True

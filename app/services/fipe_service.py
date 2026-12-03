@@ -4,14 +4,24 @@ from typing import Optional, List, Dict, Any
 from sqlalchemy.orm import Session
 
 from app.db.models import (
-    VehicleMake, VehicleModel, VehicleVersion, VehicleEngine, VehicleTransmission, VehicleFuel, Vehicle,
+    VehicleMake, VehicleModel, VehicleEngine, VehicleTransmission, VehicleFuel, Vehicle,
     FipeCacheTracking, SyncLog
 )
 from app.providers.tabelafipe_provider import TabelaFipeProvider
 from app.core.config import settings
 from app.services.vehicle_normalizer import normalize_make, normalize_model, parse_version_specs
+from app.services.vehicle_versions import get_or_create_version
 
 logger = logging.getLogger("fipe_service")
+_FIPE_MONTHS_PT = (
+    "janeiro", "fevereiro", "março", "abril", "maio", "junho",
+    "julho", "agosto", "setembro", "outubro", "novembro", "dezembro",
+)
+
+
+def _current_fipe_reference_label(moment: Optional[datetime] = None) -> str:
+    moment = moment or datetime.now(timezone.utc)
+    return f"{_FIPE_MONTHS_PT[moment.month - 1]}/{moment.year}"
 
 class FipeService:
     """
@@ -28,7 +38,7 @@ class FipeService:
         ref_data = self.provider.get_reference_period() if settings.FIPE_AUTO_UPDATE else None
         if ref_data and "label" in ref_data:
             return str(ref_data["label"])
-        return "outubro/2026"
+        return _current_fipe_reference_label()
 
     def is_cache_valid(self, cache_key: str, current_ref: str) -> bool:
         record = self.db.query(FipeCacheTracking).filter_by(cache_key=cache_key).first()
@@ -182,13 +192,7 @@ class FipeService:
                             self.db.add(db_trans)
                             self.db.flush()
 
-                    # Version
-                    norm_ver = ver_name.strip().upper()
-                    db_version = self.db.query(VehicleVersion).filter_by(normalized_name=norm_ver).first()
-                    if not db_version:
-                        db_version = VehicleVersion(name=ver_name.strip(), normalized_name=norm_ver)
-                        self.db.add(db_version)
-                        self.db.flush()
+                    db_version = get_or_create_version(self.db, db_model.id, ver_name)
 
                     # Vehicle
                     v_existing = self.db.query(Vehicle).filter_by(

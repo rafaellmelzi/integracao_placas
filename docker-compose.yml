@@ -24,7 +24,8 @@ services:
     ports:
       - "8000:8000"
 
-    # Carrega todas as configurações do arquivo .env
+    # Carrega o .env no ambiente do container. `docker compose restart` não relê este arquivo;
+    # depois de editar o .env use `docker compose up -d --force-recreate`.
     env_file:
       - .env
 

@@ -9,15 +9,16 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.db.models import (
     VehiclePlateCache, Vehicle, VehicleMake, VehicleModel,
-    VehicleVersion, VehicleEngine, VehicleFuel, VehicleTransmission
+    VehicleEngine, VehicleFuel, VehicleTransmission
 )
 from app.providers.mock_plate_provider import MockPlateProvider
 from app.providers.apiplaca_provider import ApiPlacaProvider
 from app.providers.placafipe_provider import PlacaFipeProvider
 from app.providers.fipeplaca_provider import FipePlacaProvider
 from app.services.vehicle_normalizer import (
-    normalize_make, normalize_model, normalize_engine
+    normalize_make, normalize_model, normalize_engine, parse_model_year
 )
+from app.services.vehicle_versions import get_or_create_version
 
 logger = logging.getLogger(__name__)
 
@@ -280,13 +281,7 @@ class PlateLookupService:
             self.db.flush()
 
         version_str = info.get("version", "").strip() if info.get("version") else ""
-        version = None
-        if version_str:
-            version = self.db.query(VehicleVersion).filter(VehicleVersion.name == version_str).first()
-            if not version:
-                version = VehicleVersion(name=version_str, normalized_name=version_str.upper())
-                self.db.add(version)
-                self.db.flush()
+        version = get_or_create_version(self.db, model.id, version_str) if version_str else None
 
         engine = None
         if engine_desc:
@@ -314,8 +309,8 @@ class PlateLookupService:
                 self.db.add(transmission)
                 self.db.flush()
 
-        year_mfg = int(info.get("year_manufacture")) if info.get("year_manufacture") else 2020
-        year_mod = int(info.get("year_model")) if info.get("year_model") else 2021
+        year_mfg = parse_model_year(info.get("year_manufacture"))
+        year_mod = parse_model_year(info.get("year_model"))
         fipe = info.get("fipe_code")
 
         is_ambiguous = bool(info.get("is_ambiguous", False))

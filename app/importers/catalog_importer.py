@@ -1,16 +1,24 @@
 import csv
 import json
+import zipfile
 import xml.etree.ElementTree as ET
-from typing import List, Dict, Any, Tuple, Optional
+from typing import List, Dict, Any, Optional
 import openpyxl
+from defusedxml.ElementTree import fromstring as safe_xml_fromstring
+from defusedxml.common import DefusedXmlException
+from openpyxl.utils.exceptions import InvalidFileException
 from sqlalchemy.orm import Session
 
 from app.db.models import (
     Part, PartManufacturer, PartCategory, PartApplication,
     Vehicle, VehicleMake, VehicleModel, VehicleEngine, SyncLog, ConfidenceLevel
 )
-from app.services.vehicle_normalizer import normalize_make, normalize_model, normalize_engine
+from app.services.vehicle_normalizer import normalize_make, normalize_model, normalize_engine, parse_model_year
 from app.services.query_normalizer import normalize_part_query
+
+
+class CatalogImportError(ValueError):
+    """A catalog file that cannot be parsed safely."""
 
 DEFAULT_COLUMN_MAPPING = {
     "codigo": "part_number",
@@ -66,20 +74,31 @@ class CatalogImporter:
         return self._process_records(records, source_name, column_mapping)
 
     def import_from_json(self, json_str: str, source_name: str = "JSON_IMPORT", column_mapping: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
-        records = json.loads(json_str)
+        try:
+            records = json.loads(json_str)
+        except json.JSONDecodeError as exc:
+            raise CatalogImportError("JSON inválido") from exc
         if isinstance(records, dict) and "data" in records:
             records = records["data"]
+        if not isinstance(records, list):
+            raise CatalogImportError("JSON inválido")
         return self._process_records(records, source_name, column_mapping)
 
     def import_from_xlsx(self, file_bytes: bytes, source_name: str = "XLSX_IMPORT", column_mapping: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         from io import BytesIO
-        wb = openpyxl.load_workbook(filename=BytesIO(file_bytes))
-        sheet = wb.active
-        rows = list(sheet.iter_rows(values_only=True))
+        try:
+            wb = openpyxl.load_workbook(filename=BytesIO(file_bytes), read_only=True, data_only=True)
+        except (InvalidFileException, zipfile.BadZipFile, OSError, ValueError) as exc:
+            raise CatalogImportError("Arquivo XLSX inválido") from exc
+        try:
+            sheet = wb.active
+            rows = list(sheet.iter_rows(values_only=True)) if sheet is not None else []
+        finally:
+            wb.close()
         if not rows:
             return {"status": "FAILED", "processed": 0, "success": 0, "failed": 0, "message": "Empty file"}
 
-        headers = [str(h).strip().lower() for h in rows[0]]
+        headers = [str(h).strip().lower() if h is not None else "" for h in rows[0]]
         records = []
         for row in rows[1:]:
             record = {headers[i]: str(row[i]).strip() if row[i] is not None else "" for i in range(min(len(headers), len(row)))}
@@ -87,7 +106,10 @@ class CatalogImporter:
         return self._process_records(records, source_name, column_mapping)
 
     def import_from_xml(self, xml_str: str, source_name: str = "XML_IMPORT", column_mapping: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
-        root = ET.fromstring(xml_str)
+        try:
+            root = safe_xml_fromstring(xml_str)
+        except (DefusedXmlException, ET.ParseError) as exc:
+            raise CatalogImportError("XML inseguro ou inválido") from exc
         records = []
         for item in root.findall(".//item"):
             rec = {}
@@ -128,10 +150,10 @@ class CatalogImporter:
                 v_make = normalize_make(standardized.get("make"))
                 v_model = normalize_model(standardized.get("model"))
                 v_engine = normalize_engine(standardized.get("engine"))
-                year_from = int(standardized.get("year_from")) if standardized.get("year_from") and str(standardized.get("year_from")).isdigit() else 2000
-                year_to = int(standardized.get("year_to")) if standardized.get("year_to") and str(standardized.get("year_to")).isdigit() else 2025
-                position = standardized.get("position") or "Dianteiro"
-                axis = standardized.get("axis") or "Dianteiro"
+                year_from = parse_model_year(standardized.get("year_from"))
+                year_to = parse_model_year(standardized.get("year_to"))
+                position = standardized.get("position") or None
+                axis = standardized.get("axis") or None
                 notes = standardized.get("notes")
 
                 if not code or not v_make or not v_model:
